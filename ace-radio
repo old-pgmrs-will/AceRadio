@@ -1,0 +1,2327 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "textual>=2.1.2",
+#   "numpy>=2.0",
+#   "sounddevice>=0.5",
+# ]
+# ///
+"""ACE Radio: WinAmp-style TUI with spectrum, ACE Music generation, continuous play."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import multiprocessing as mp
+import os
+import random
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from multiprocessing import resource_tracker
+from pathlib import Path
+from shutil import which
+
+import numpy as np
+from rich.text import Text
+from textual import events, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.reactive import reactive
+from textual.widgets import Footer, Label, ListItem, ListView, Static
+
+DEFAULT_PROMPT = "lo-fi chill radio, soft drums, warm keys, gentle bass, instrumental"
+DEFAULT_ACE_BIN = Path("/Applications/ACE Music.app/Contents/MacOS/acemusic")
+AUDIO_SUFFIXES = {".mp3", ".wav", ".flac"}
+TRACK_NAME_RE = re.compile(r"^(\d+)-s(\d+)\.(mp3|wav|flac)$", re.IGNORECASE)
+SAMPLE_RATE = 44100
+FFT_SIZE = 2048
+# Analysis band count; display resamples to the widget width.
+N_BARS = 96
+# Larger blocks + high latency: Bluetooth sinks underrun easily with tiny callbacks.
+AUDIO_BLOCK = 8192
+AUDIO_CONTEXT = mp.get_context("spawn")
+_HANNING_FFT = np.hanning(FFT_SIZE).astype(np.float32)
+SETTINGS_PATH = Path.home() / ".config" / "ace-radio" / "settings.json"
+
+
+def display_path(path: Path | str) -> str:
+    text = str(path)
+    home = str(Path.home())
+    if text == home:
+        return "~"
+    if text.startswith(home + os.sep):
+        return "~/" + text[len(home) + 1 :]
+    return text
+_DARWIN_ASCII_LAYOUT_IDS = (
+    "com.apple.keylayout.ABC",
+    "com.apple.keylayout.US",
+    "com.apple.keylayout.British",
+)
+_WIN_US_KLID = "00000409"
+_LINUX_IBUS_ENGINES = ("xkb:us::eng", "xkb:us::", "xkb:gb::eng")
+_LINUX_FCITX5_IMS = ("keyboard-us", "keyboard-us-altgr-intl", "keyboard-gb")
+_LINUX_XKB_LAYOUTS = ("us", "gb")
+_GNOME_LATIN_XKB = frozenset(
+    {"us", "gb", "au", "ca", "ie", "nz", "za", "latam", "es", "pt", "fr", "de", "it", "ch"}
+)
+
+
+def key_is_halfwidth_ascii(event: events.Key) -> bool:
+    """True for named keys and single ASCII chars; false for CJK / fullwidth text."""
+    char = event.character
+    if char is None:
+        return True
+    return len(char) == 1 and ord(char) < 128
+
+
+def prepare_ascii_input_process() -> None:
+    """Best-effort process setup before the TUI opens (Windows ImmDisableIME)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        imm32 = ctypes.WinDLL("imm32", use_last_error=True)
+        imm32.ImmDisableIME.argtypes = [ctypes.c_uint32]
+        imm32.ImmDisableIME.restype = ctypes.c_bool
+        # DWORD(-1): disable IME for every thread in this process. Must run before windows.
+        imm32.ImmDisableIME(0xFFFFFFFF)
+    except Exception:
+        pass
+
+
+def _run_cmd(argv: list[str], *, timeout: float = 2.0) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+class AsciiInputGuard:
+    """Force halfwidth ASCII input while the app runs; restore previous IME/layout on exit.
+
+    Platform backends (best-effort; Textual also drops non-ASCII keys via on_key):
+    - macOS: Text Input Source Services → ABC/US keyboard layout
+    - Windows: ImmDisableIME + US layout (LoadKeyboardLayout / ActivateKeyboardLayout / conhost)
+    - Linux: ibus engine, fcitx5/fcitx remote, GNOME input-sources current, X11 setxkbmap
+    """
+
+    def __init__(self) -> None:
+        self._active = False
+        self._state: dict = {}
+        self._darwin_api: dict | None = None
+
+    def activate(self) -> None:
+        if self._active:
+            return
+        try:
+            if sys.platform == "darwin":
+                self._activate_darwin()
+            elif sys.platform == "win32":
+                self._activate_win32()
+            elif sys.platform.startswith("linux"):
+                self._activate_linux()
+        except Exception:
+            self._active = False
+
+    def ensure(self) -> None:
+        if not self._active:
+            return
+        try:
+            if sys.platform == "darwin":
+                self._ensure_darwin()
+            elif sys.platform == "win32":
+                self._ensure_win32()
+            elif sys.platform.startswith("linux"):
+                self._ensure_linux()
+        except Exception:
+            pass
+
+    def deactivate(self) -> None:
+        if not self._active and not self._state:
+            return
+        state = self._state
+        self._active = False
+        self._state = {}
+        try:
+            if sys.platform == "darwin":
+                self._deactivate_darwin(state)
+            elif sys.platform == "win32":
+                self._deactivate_win32(state)
+            elif sys.platform.startswith("linux"):
+                self._deactivate_linux(state)
+        except Exception:
+            pass
+
+    # --- macOS -----------------------------------------------------------------
+
+    def _darwin_load(self) -> dict | None:
+        if self._darwin_api is not None:
+            return self._darwin_api or None
+        try:
+            import ctypes
+            import ctypes.util
+
+            carbon = ctypes.CDLL(ctypes.util.find_library("Carbon"))
+            cf = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+            CFStringRef = ctypes.c_void_p
+            CFTypeRef = ctypes.c_void_p
+            kCFStringEncodingUTF8 = 0x08000100
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = CFStringRef
+            cf.CFRelease.argtypes = [CFTypeRef]
+            cf.CFRetain.argtypes = [CFTypeRef]
+            cf.CFRetain.restype = CFTypeRef
+            cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+            cf.CFArrayGetCount.restype = ctypes.c_long
+            cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+            cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+            cf.CFStringGetCString.argtypes = [CFStringRef, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+            cf.CFStringGetCString.restype = ctypes.c_bool
+            cf.CFStringGetLength.argtypes = [CFStringRef]
+            cf.CFStringGetLength.restype = ctypes.c_long
+            cf.CFDictionaryCreate.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            cf.CFDictionaryCreate.restype = ctypes.c_void_p
+            kCFTypeDictionaryKeyCallBacks = ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryKeyCallBacks")
+            kCFTypeDictionaryValueCallBacks = ctypes.c_void_p.in_dll(cf, "kCFTypeDictionaryValueCallBacks")
+            kTISPropertyInputSourceID = ctypes.c_void_p.in_dll(carbon, "kTISPropertyInputSourceID")
+            carbon.TISCreateInputSourceList.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+            carbon.TISCreateInputSourceList.restype = ctypes.c_void_p
+            carbon.TISGetInputSourceProperty.argtypes = [ctypes.c_void_p, CFStringRef]
+            carbon.TISGetInputSourceProperty.restype = CFTypeRef
+            carbon.TISSelectInputSource.argtypes = [ctypes.c_void_p]
+            carbon.TISSelectInputSource.restype = ctypes.c_int32
+            carbon.TISEnableInputSource.argtypes = [ctypes.c_void_p]
+            carbon.TISEnableInputSource.restype = ctypes.c_int32
+            carbon.TISCopyCurrentKeyboardInputSource.restype = ctypes.c_void_p
+            carbon.TISCopyCurrentASCIICapableKeyboardLayoutInputSource.restype = ctypes.c_void_p
+
+            def cfstr(s: str):
+                return cf.CFStringCreateWithCString(None, s.encode(), kCFStringEncodingUTF8)
+
+            def cfstr_to_py(ref) -> str | None:
+                if not ref:
+                    return None
+                n = cf.CFStringGetLength(ref)
+                buf = ctypes.create_string_buffer(max(64, n * 4 + 1))
+                if not cf.CFStringGetCString(ref, buf, len(buf), kCFStringEncodingUTF8):
+                    return None
+                return buf.value.decode()
+
+            def source_id(src) -> str | None:
+                return cfstr_to_py(carbon.TISGetInputSourceProperty(src, kTISPropertyInputSourceID))
+
+            def find_source(sid: str, *, include_all: bool):
+                keys = (ctypes.c_void_p * 1)(kTISPropertyInputSourceID)
+                vals = (ctypes.c_void_p * 1)(cfstr(sid))
+                filt = cf.CFDictionaryCreate(
+                    None, keys, vals, 1, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks
+                )
+                arr = carbon.TISCreateInputSourceList(filt, include_all)
+                cf.CFRelease(filt)
+                if not arr or cf.CFArrayGetCount(arr) == 0:
+                    if arr:
+                        cf.CFRelease(arr)
+                    return None
+                src = cf.CFRetain(cf.CFArrayGetValueAtIndex(arr, 0))
+                cf.CFRelease(arr)
+                return src
+
+            def current_id() -> str | None:
+                src = carbon.TISCopyCurrentKeyboardInputSource()
+                if not src:
+                    return None
+                sid = source_id(src)
+                cf.CFRelease(src)
+                return sid
+
+            self._darwin_api = {
+                "cf": cf,
+                "carbon": carbon,
+                "source_id": source_id,
+                "find_source": find_source,
+                "current_id": current_id,
+            }
+            return self._darwin_api
+        except Exception:
+            self._darwin_api = {}
+            return None
+
+    def _activate_darwin(self) -> None:
+        api = self._darwin_load()
+        if not api:
+            return
+        prev = api["current_id"]()
+        ascii_src = None
+        ascii_id = None
+        for sid in _DARWIN_ASCII_LAYOUT_IDS:
+            enabled = api["find_source"](sid, include_all=False)
+            if enabled:
+                ascii_src, ascii_id = enabled, sid
+                break
+        if ascii_src is None:
+            for sid in _DARWIN_ASCII_LAYOUT_IDS:
+                installed = api["find_source"](sid, include_all=True)
+                if installed:
+                    api["carbon"].TISEnableInputSource(installed)
+                    ascii_src, ascii_id = installed, sid
+                    break
+        if ascii_src is None:
+            ascii_src = api["carbon"].TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
+            if ascii_src:
+                ascii_id = api["source_id"](ascii_src)
+        if not ascii_src or not ascii_id:
+            return
+        if api["carbon"].TISSelectInputSource(ascii_src) == 0:
+            self._state = {"prev_id": prev, "ascii_id": ascii_id}
+            self._active = True
+        api["cf"].CFRelease(ascii_src)
+
+    def _ensure_darwin(self) -> None:
+        ascii_id = self._state.get("ascii_id")
+        api = self._darwin_load()
+        if not api or not ascii_id or api["current_id"]() == ascii_id:
+            return
+        src = api["find_source"](ascii_id, include_all=True)
+        if not src:
+            return
+        api["carbon"].TISEnableInputSource(src)
+        api["carbon"].TISSelectInputSource(src)
+        api["cf"].CFRelease(src)
+
+    def _deactivate_darwin(self, state: dict) -> None:
+        prev = state.get("prev_id")
+        api = self._darwin_load()
+        if not api or not prev:
+            return
+        src = api["find_source"](prev, include_all=True)
+        if src:
+            api["carbon"].TISSelectInputSource(src)
+            api["cf"].CFRelease(src)
+
+    # --- Windows ---------------------------------------------------------------
+
+    def _win_user32(self):
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+        user32.GetKeyboardLayout.restype = wintypes.HKL
+        user32.LoadKeyboardLayoutW.argtypes = [wintypes.LPCWSTR, wintypes.UINT]
+        user32.LoadKeyboardLayoutW.restype = wintypes.HKL
+        user32.ActivateKeyboardLayout.argtypes = [wintypes.HKL, wintypes.UINT]
+        user32.ActivateKeyboardLayout.restype = wintypes.HKL
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        kernel32.GetConsoleWindow.restype = wintypes.HWND
+        return user32, kernel32
+
+    def _win_apply_hkl(self, hkl) -> None:
+        import ctypes
+
+        user32, kernel32 = self._win_user32()
+        KLF_SETFORPROCESS = 0x00000100
+        WM_INPUTLANGCHANGEREQUEST = 0x0050
+        user32.ActivateKeyboardLayout(hkl, KLF_SETFORPROCESS)
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, ctypes.c_void_p(hkl).value or 0)
+
+    def _activate_win32(self) -> None:
+        prepare_ascii_input_process()
+        user32, _kernel32 = self._win_user32()
+        prev = user32.GetKeyboardLayout(0)
+        KLF_ACTIVATE = 0x00000001
+        hkl = user32.LoadKeyboardLayoutW(_WIN_US_KLID, KLF_ACTIVATE)
+        if not hkl:
+            return
+        self._win_apply_hkl(hkl)
+        self._state = {"prev_hkl": prev, "ascii_hkl": hkl}
+        self._active = True
+
+    def _ensure_win32(self) -> None:
+        ascii_hkl = self._state.get("ascii_hkl")
+        if not ascii_hkl:
+            return
+        user32, _kernel32 = self._win_user32()
+        current = user32.GetKeyboardLayout(0)
+        # Compare language id (low word); device handle may differ.
+        if (int(current) & 0xFFFF) == (int(ascii_hkl) & 0xFFFF):
+            return
+        self._win_apply_hkl(ascii_hkl)
+
+    def _deactivate_win32(self, state: dict) -> None:
+        prev = state.get("prev_hkl")
+        if not prev:
+            return
+        self._win_apply_hkl(prev)
+
+    # --- Linux -----------------------------------------------------------------
+
+    def _activate_linux(self) -> None:
+        state: dict = {}
+        if which("ibus"):
+            probe = _run_cmd(["ibus", "engine"])
+            if probe is not None and probe.returncode == 0:
+                state["ibus_prev"] = probe.stdout.strip()
+                for engine in _LINUX_IBUS_ENGINES:
+                    switched = _run_cmd(["ibus", "engine", engine])
+                    if switched is not None and switched.returncode == 0:
+                        state["ibus_ascii"] = engine
+                        break
+        if which("fcitx5-remote"):
+            probe = _run_cmd(["fcitx5-remote", "-n"])
+            if probe is not None and probe.returncode == 0:
+                state["fcitx5_prev"] = probe.stdout.strip()
+                for im in _LINUX_FCITX5_IMS:
+                    switched = _run_cmd(["fcitx5-remote", "-s", im])
+                    if switched is not None and switched.returncode == 0:
+                        state["fcitx5_ascii"] = im
+                        break
+        elif which("fcitx-remote"):
+            # fcitx4: -c closes the input window (ASCII passthrough for many setups).
+            probe = _run_cmd(["fcitx-remote"])
+            if probe is not None:
+                state["fcitx4_closed"] = True
+                _run_cmd(["fcitx-remote", "-c"])
+        if which("gsettings"):
+            sources_p = _run_cmd(["gsettings", "get", "org.gnome.desktop.input-sources", "sources"])
+            current_p = _run_cmd(["gsettings", "get", "org.gnome.desktop.input-sources", "current"])
+            if (
+                sources_p is not None
+                and sources_p.returncode == 0
+                and current_p is not None
+                and current_p.returncode == 0
+            ):
+                idx = self._gnome_ascii_source_index(sources_p.stdout.strip())
+                if idx is not None:
+                    try:
+                        prev_idx = int(current_p.stdout.strip())
+                    except ValueError:
+                        prev_idx = None
+                    if prev_idx is not None and prev_idx != idx:
+                        set_p = _run_cmd(
+                            ["gsettings", "set", "org.gnome.desktop.input-sources", "current", str(idx)]
+                        )
+                        if set_p is not None and set_p.returncode == 0:
+                            state["gnome_prev_current"] = prev_idx
+                            state["gnome_ascii_current"] = idx
+        # X11 only: setxkbmap fights Wayland compositors.
+        if os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY") and which("setxkbmap"):
+            query = _run_cmd(["setxkbmap", "-query"])
+            if query is not None and query.returncode == 0:
+                prev_layout = None
+                for line in query.stdout.splitlines():
+                    if line.startswith("layout:"):
+                        prev_layout = line.split(":", 1)[1].strip().split(",")[0]
+                        break
+                for layout in _LINUX_XKB_LAYOUTS:
+                    set_p = _run_cmd(["setxkbmap", "-layout", layout])
+                    if set_p is not None and set_p.returncode == 0:
+                        state["xkb_prev"] = prev_layout
+                        state["xkb_ascii"] = layout
+                        break
+        if state:
+            self._state = state
+            self._active = True
+
+    @staticmethod
+    def _gnome_ascii_source_index(sources_gvariant: str) -> int | None:
+        # Example: [('xkb', 'jp'), ('ibus', 'anthy'), ('xkb', 'us')]
+        entries = re.findall(r"\('([^']+)',\s*'([^']+)'\)", sources_gvariant)
+        prefer: int | None = None
+        fallback: int | None = None
+        for i, (kind, name) in enumerate(entries):
+            if kind != "xkb":
+                continue
+            base = name.split("+", 1)[0]
+            if base == "us":
+                return i
+            if prefer is None and base in _GNOME_LATIN_XKB:
+                prefer = i
+            if fallback is None:
+                fallback = i
+        return prefer if prefer is not None else fallback
+
+    def _ensure_linux(self) -> None:
+        state = self._state
+        if eng := state.get("ibus_ascii"):
+            cur = _run_cmd(["ibus", "engine"])
+            if cur is not None and cur.returncode == 0 and cur.stdout.strip() != eng:
+                _run_cmd(["ibus", "engine", eng])
+        if im := state.get("fcitx5_ascii"):
+            cur = _run_cmd(["fcitx5-remote", "-n"])
+            if cur is not None and cur.returncode == 0 and cur.stdout.strip() != im:
+                _run_cmd(["fcitx5-remote", "-s", im])
+        if state.get("fcitx4_closed") and which("fcitx-remote"):
+            _run_cmd(["fcitx-remote", "-c"])
+        if (idx := state.get("gnome_ascii_current")) is not None:
+            cur = _run_cmd(["gsettings", "get", "org.gnome.desktop.input-sources", "current"])
+            if cur is not None and cur.returncode == 0 and cur.stdout.strip() != str(idx):
+                _run_cmd(["gsettings", "set", "org.gnome.desktop.input-sources", "current", str(idx)])
+        if layout := state.get("xkb_ascii"):
+            query = _run_cmd(["setxkbmap", "-query"])
+            if query is not None and query.returncode == 0:
+                current = None
+                for line in query.stdout.splitlines():
+                    if line.startswith("layout:"):
+                        current = line.split(":", 1)[1].strip().split(",")[0]
+                        break
+                if current != layout:
+                    _run_cmd(["setxkbmap", "-layout", layout])
+
+    def _deactivate_linux(self, state: dict) -> None:
+        if (prev := state.get("ibus_prev")) is not None and which("ibus"):
+            _run_cmd(["ibus", "engine", prev])
+        if (prev := state.get("fcitx5_prev")) is not None and which("fcitx5-remote"):
+            _run_cmd(["fcitx5-remote", "-s", prev])
+        if state.get("fcitx4_closed") and which("fcitx-remote"):
+            _run_cmd(["fcitx-remote", "-o"])  # reopen input method
+        if (prev := state.get("gnome_prev_current")) is not None and which("gsettings"):
+            _run_cmd(["gsettings", "set", "org.gnome.desktop.input-sources", "current", str(prev)])
+        if (prev := state.get("xkb_prev")) and which("setxkbmap"):
+            _run_cmd(["setxkbmap", "-layout", prev])
+
+
+@dataclass(frozen=True)
+class SpectrumPalette:
+    id: str
+    title: str
+    low: str
+    mid: str
+    high: str
+    peak: str
+    peak_hot: str
+    empty: str
+
+    def swatch_label(self) -> Text:
+        text = Text()
+        text.append("█", style=self.low)
+        text.append("█", style=self.mid)
+        text.append("█", style=self.high)
+        text.append("•", style=self.peak)
+        text.append(f"  {self.title}", style="#dddddd")
+        return text
+
+
+SPECTRUM_PALETTES: tuple[SpectrumPalette, ...] = (
+    SpectrumPalette(
+        "winamp",
+        "WinAmp Classic",
+        low="#33ff33",
+        mid="#ffcc00",
+        high="#ff2222",
+        peak="#ffff66",
+        peak_hot="#ff3333",
+        empty="#0a2a0a",
+    ),
+    SpectrumPalette(
+        "ocean",
+        "Ocean Cyan",
+        low="#1ec8ff",
+        mid="#3d7cff",
+        high="#b44dff",
+        peak="#e8f7ff",
+        peak_hot="#ffffff",
+        empty="#061018",
+    ),
+    SpectrumPalette(
+        "amber",
+        "Amber Fire",
+        low="#ffb000",
+        mid="#ff6a00",
+        high="#ff2a2a",
+        peak="#ffe566",
+        peak_hot="#ffffff",
+        empty="#1a1000",
+    ),
+    SpectrumPalette(
+        "ice",
+        "Ice White",
+        low="#9ad7ff",
+        mid="#5eb0ff",
+        high="#ffffff",
+        peak="#ffffff",
+        peak_hot="#ffdce8",
+        empty="#0a1218",
+    ),
+    SpectrumPalette(
+        "matrix",
+        "Matrix Green",
+        low="#00ff66",
+        mid="#00cc44",
+        high="#b6ff00",
+        peak="#d7ff9a",
+        peak_hot="#ffffff",
+        empty="#001408",
+    ),
+    SpectrumPalette(
+        "sunset",
+        "Sunset Strip",
+        low="#ff5ea8",
+        mid="#ff7a3d",
+        high="#ffd13b",
+        peak="#fff0a8",
+        peak_hot="#ffffff",
+        empty="#180810",
+    ),
+    SpectrumPalette(
+        "mono",
+        "Mono Paper",
+        low="#9a9a9a",
+        mid="#d0d0d0",
+        high="#ffffff",
+        peak="#ffffff",
+        peak_hot="#ffffff",
+        empty="#141414",
+    ),
+    SpectrumPalette(
+        "synthwave",
+        "Synthwave",
+        low="#854aff",
+        mid="#fe46d7",
+        high="#38ecff",
+        peak="#eeffff",
+        peak_hot="#ff90ea",
+        empty="#110720",
+    ),
+    SpectrumPalette(
+        "aurora",
+        "Aurora Mint",
+        low="#16a594",
+        mid="#40ffd0",
+        high="#caff75",
+        peak="#f2ffe3",
+        peak_hot="#ffe570",
+        empty="#031915",
+    ),
+    SpectrumPalette(
+        "ruby",
+        "Ruby Pulse",
+        low="#ec2454",
+        mid="#ff6682",
+        high="#ffb7ac",
+        peak="#fff3df",
+        peak_hot="#ffcc65",
+        empty="#20050e",
+    ),
+)
+PALETTE_BY_ID = {p.id: p for p in SPECTRUM_PALETTES}
+
+
+def load_settings() -> dict:
+    try:
+        return json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_settings(data: dict) -> None:
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SETTINGS_PATH.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+@dataclass(frozen=True)
+class Track:
+    index: int
+    seed: str
+    path: Path
+
+    @property
+    def label(self) -> str:
+        if self.seed == "file":
+            return f"  {self.path.name}"
+        # Seed is uint32 decimal (1–10 digits); pad so the format column lines up.
+        return f"  {self.index:04d}   Seed {self.seed:<10}   {self.path.suffix[1:].upper()}"
+
+
+def discover_existing(outdir: Path) -> tuple[list[Track], int]:
+    if not outdir.is_dir():
+        return [], 0
+    files = sorted(
+        (
+            p
+            for p in outdir.iterdir()
+            if p.is_file()
+            and p.suffix.lower() in AUDIO_SUFFIXES
+            and not p.name.startswith(".")
+        ),
+        key=lambda p: p.name.lower(),
+    )
+    numbered: list[Track] = []
+    orphans: list[Path] = []
+    max_idx = 0
+    for path in files:
+        match = TRACK_NAME_RE.match(path.name)
+        if match:
+            idx = int(match.group(1))
+            max_idx = max(max_idx, idx)
+            numbered.append(Track(index=idx, seed=match.group(2), path=path))
+        else:
+            orphans.append(path)
+    numbered.sort(key=lambda t: (t.index, t.path.name.lower()))
+    tracks = numbered + [Track(index=0, seed="file", path=path) for path in orphans]
+    return tracks, max_idx
+
+
+def kill_process_tree(proc: subprocess.Popen[bytes] | subprocess.Popen[str] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=2)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+class Cancelled(Exception):
+    """Raised when shutdown cancels a child process."""
+
+
+def decode_audio(
+    path: Path,
+    sr: int = SAMPLE_RATE,
+    stop_event: threading.Event | None = None,
+    on_proc: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+):
+    """Decode with ffmpeg. Must drain stdout while running (avoid pipe deadlock)."""
+    ffmpeg = which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found on PATH")
+    cmd = [
+        ffmpeg,
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-f",
+        "f32le",
+        "-ac",
+        "1",
+        "-ar",
+        str(sr),
+        "-",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    if on_proc is not None:
+        on_proc(proc)
+
+    cancel = threading.Event()
+
+    def watch_cancel() -> None:
+        while not cancel.is_set() and proc.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                kill_process_tree(proc)
+                return
+            time.sleep(0.05)
+
+    watcher = threading.Thread(target=watch_cancel, daemon=True)
+    watcher.start()
+    try:
+        # communicate() reads pipes so ffmpeg cannot block on a full stdout buffer.
+        raw, err = proc.communicate()
+        if stop_event is not None and stop_event.is_set():
+            raise Cancelled("decode cancelled")
+        if proc.returncode != 0:
+            msg = (err or b"").decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
+            raise RuntimeError(f"ffmpeg decode failed: {msg}")
+    finally:
+        cancel.set()
+        watcher.join(timeout=1)
+        if on_proc is not None:
+            on_proc(None)
+
+    samples = np.frombuffer(raw, dtype=np.float32)
+    if not samples.size:
+        raise RuntimeError(f"empty decode: {path}")
+    # Normalize directly into shared PCM on the decode worker, never the UI thread.
+    pcm = AUDIO_CONTEXT.RawArray("f", samples.size)
+    peak = float(np.max(np.abs(samples)))
+    np.multiply(samples, 0.9 / peak if peak > 1e-6 else 1.0,
+                out=np.frombuffer(pcm, dtype=np.float32))
+    return pcm
+
+
+_FFT_EDGES = np.searchsorted(
+    np.fft.rfftfreq(FFT_SIZE, 1 / SAMPLE_RATE), np.geomspace(40, 16000, N_BARS + 1)
+)
+_BAND_WIDTHS = np.maximum(1, np.diff(_FFT_EDGES))
+
+
+def fft_bands(samples: np.ndarray) -> np.ndarray:
+    if samples.size < FFT_SIZE:
+        samples = np.pad(samples, (FFT_SIZE - samples.size, 0))
+    mag = np.abs(np.fft.rfft(samples * _HANNING_FFT))
+    # Prefix sums give the mean of every frequency range, including empty bins.
+    sums = np.cumsum(mag, dtype=np.float64)
+    bands = np.diff(sums[_FFT_EDGES - 1]) / _BAND_WIDTHS
+    bands = np.log1p(bands * 8.0)
+    return (bands / max(bands.max(), 1e-9)).astype(np.float32)
+
+
+def format_time(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def clear_ace_backlog(ace_bin: Path) -> str:
+    """Stop a piled-up ACE Music job queue so a fresh generate can start."""
+    try:
+        raw = subprocess.check_output(
+            [str(ace_bin), "ps", "--json"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+        data = json.loads(raw)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+        return "ACE service not running yet"
+    jobs = data.get("generating") or []
+    if not jobs:
+        return "ACE queue empty"
+    # Large backlogs come from killed ace-radio runs leaving service jobs behind.
+    if len(jobs) >= 5:
+        subprocess.run(
+            [str(ace_bin), "service", "stop"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=60,
+        )
+        return f"cleared ACE service backlog ({len(jobs)} jobs)"
+    stopped = 0
+    for song in jobs:
+        sid = song.get("id")
+        if not sid:
+            continue
+        subprocess.run(
+            [str(ace_bin), "stop", "-q", sid],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=15,
+        )
+        stopped += 1
+    return f"stopped {stopped} ACE jobs"
+
+
+def resize_bars(values: np.ndarray, count: int) -> np.ndarray:
+    """Stretch or shrink bar levels to fill the visible width."""
+    count = max(1, int(count))
+    if values.size == count:
+        return values.astype(np.float32, copy=False)
+    if values.size == 0:
+        return np.zeros(count, dtype=np.float32)
+    if count == 1:
+        return np.array([float(np.max(values))], dtype=np.float32)
+    x_old = np.linspace(0.0, 1.0, num=values.size, dtype=np.float64)
+    x_new = np.linspace(0.0, 1.0, num=count, dtype=np.float64)
+    return np.interp(x_new, x_old, values.astype(np.float64)).astype(np.float32)
+
+
+def audio_output(pcm, state, connection) -> None:
+    """Spawned process. Only the callback writes the playhead and underrun count."""
+    try:
+        import sounddevice as sd
+
+        audio = np.frombuffer(pcm, dtype=np.float32)
+        pos = 0
+        drained = threading.Event()
+
+        def output(buffer, frames, timing, status):
+            nonlocal pos
+            if status.output_underflow:
+                state[2] += 1
+            if state[0]:
+                buffer.fill(0)
+                return
+            count = min(frames, len(audio) - pos)
+            buffer[:count, 0] = audio[pos:pos + count]
+            if count < frames:
+                buffer[count:].fill(0)
+            pos += count
+            # The device will play this block later, not when the callback returns.
+            delay = max(0.0, timing.outputBufferDacTime - timing.currentTime)
+            state[3] = time.monotonic_ns() + int((delay + count / SAMPLE_RATE) * 1e9)
+            state[1] = pos
+            if pos == len(audio):
+                raise sd.CallbackStop
+
+        with sd.OutputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                             blocksize=AUDIO_BLOCK, latency="high", callback=output,
+                             finished_callback=drained.set) as stream:
+            connection.send("ready")
+            while not drained.is_set():
+                if connection.poll(0.04):  # parent closed its end (skip, quit or crash)
+                    stream.abort()
+                    return
+            if pos != len(audio):
+                raise RuntimeError("audio output stopped unexpectedly")
+            connection.send("finished")
+    except (EOFError, BrokenPipeError):
+        pass
+    except Exception as exc:
+        connection.send(f"play failed: {exc}")
+    finally:
+        connection.close()
+
+
+class SpectrumPlayer:
+    def __init__(self) -> None:
+        self.process = None
+        self.connection = None
+        self.audio = None
+        self.paused = False
+        self.ready = False
+        self.underruns = 0
+        self.levels = np.zeros(N_BARS, dtype=np.float32)
+        self.peaks = np.zeros(N_BARS, dtype=np.float32)
+
+    @property
+    def active(self) -> bool:
+        return self.process is not None
+
+    def start(self, pcm) -> None:
+        self.stop()
+        self.audio = np.frombuffer(pcm, dtype=np.float32)
+        # Pause (UI), submitted frames, underflows and block end time (audio).
+        self.state = AUDIO_CONTEXT.RawArray("q", 4)
+        self.connection, child = AUDIO_CONTEXT.Pipe()
+        proc = AUDIO_CONTEXT.Process(target=audio_output, args=(pcm, self.state, child),
+                                     daemon=True, name="ace-radio-output")
+        try:
+            proc.start()
+            self.process = proc
+        except Exception:
+            self.stop()
+            raise
+        finally:
+            child.close()
+
+    def toggle_pause(self) -> bool:
+        if not self.active:
+            return False
+        self.paused = not self.paused
+        self.state[0] = self.paused
+        return True
+
+    def stop(self) -> None:
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+        if self.process is not None:
+            self.process.join(0.25)
+            if self.process.is_alive():
+                self.process.terminate()
+                self.process.join(0.25)
+            if self.process.is_alive():
+                self.process.kill()
+                self.process.join()
+            self.process.close()
+            self.process = None
+            self.underruns += self.state[2]
+        self.audio = None
+        self.paused = self.ready = False
+        self.levels.fill(0)
+        self.peaks.fill(0)
+
+    def poll(self) -> str | None:
+        if self.connection is None or not self.connection.poll():
+            return None
+        try:
+            message = self.connection.recv()
+        except (EOFError, OSError):
+            return "play failed: audio process exited"
+        if message == "ready":
+            self.ready = True
+        elif message == "finished":
+            self.state[3] = 0
+        return message
+
+    def snapshot(self, *, spectrum: bool = True) -> tuple[float, float]:
+        if self.audio is None:
+            return 0.0, 0.0
+        remaining_ns = max(0, self.state[3] - time.monotonic_ns())
+        pos = max(0, self.state[1] - remaining_ns * SAMPLE_RATE // 1_000_000_000)
+        if not spectrum:
+            return pos / SAMPLE_RATE, len(self.audio) / SAMPLE_RATE
+        if self.paused:
+            self.levels *= 0.85
+            self.peaks = np.maximum(0.0, self.peaks - 0.03)
+        else:
+            bands = fft_bands(self.audio[max(0, pos - FFT_SIZE):pos])
+            self.levels = np.maximum(bands, self.levels * 0.72)
+            self.peaks = np.maximum(bands, self.peaks - 0.025)
+        return pos / SAMPLE_RATE, len(self.audio) / SAMPLE_RATE
+
+
+class SpectrumView(Static):
+    """WinAmp-like spectrum analyzer that fills its widget box."""
+
+    demo_time: reactive[float | None] = reactive(None)
+    shutting_down = reactive(False)
+    _shutdown_logo = (
+        " #### #   # #   # ##### ####   ###  #   # #   #",
+        "#     #   # #   #   #   #   # #   # #   # ##  #",
+        " ###  ##### #   #   #   #   # #   # # # # # # #",
+        "    # #   # #   #   #   #   # #   # # # # #  ##",
+        "####  #   #  ###    #   ####   ###   # #  #   #",
+    )
+    _logo = (
+        " ###  ##### #####   ####   ###  ####  #####  ### ",
+        "#   # #     #       #   # #   # #   #   #   #   #",
+        "##### #     ####    ####  ##### #   #   #   #   #",
+        "#   # #     #       #  #  #   # #   #   #   #   #",
+        "#   # ##### #####   #   # #   # ####  #####  ### ",
+    )
+
+    def __init__(self, palette: SpectrumPalette | None = None) -> None:
+        super().__init__(id="spectrum")
+        self._levels = np.zeros(N_BARS, dtype=np.float32)
+        self._peaks = np.zeros(N_BARS, dtype=np.float32)
+        self._palette = palette or SPECTRUM_PALETTES[0]
+        self._demo_started = 0.0
+
+    def set_palette(self, palette: SpectrumPalette) -> None:
+        if self.demo_time is not None and palette != self._palette:
+            self._demo_started = time.monotonic()
+            self.demo_time = 0.0
+        self._palette = palette
+        self.refresh()
+
+    def update_demo(self, active: bool) -> None:
+        if not active:
+            self.demo_time = None
+            return
+        now = time.monotonic()
+        if self.demo_time is None:
+            self._demo_started = now
+        self.demo_time = now - self._demo_started
+
+    def set_levels(self, levels: np.ndarray, peaks: np.ndarray) -> None:
+        if np.array_equal(self._levels, levels) and np.array_equal(self._peaks, peaks):
+            return
+        self._levels[:] = levels
+        self._peaks[:] = peaks
+        self.refresh()
+
+    def _demo_frame(self, width: int, rows: int, t: float) -> Text:
+        index = SPECTRUM_PALETTES.index(self._palette) + int(t // 5)
+        pal = SPECTRUM_PALETTES[index % len(SPECTRUM_PALETTES)]
+        message = "Generating your first track"
+        if width < len(message) + 3:
+            message = "Generating first track" if width >= 25 else "Track 1"
+        dots = "." * (1 + int(t * 2) % 3)
+        caption = Text(f"{message}{dots:<3}"[:width].center(width), style=f"{pal.peak} on {pal.empty}")
+        if rows == 1:
+            return caption
+        rows -= 1
+        blank = (" ", None)
+        grid = [[blank] * width for _ in range(rows)]
+        cx, cy = (width - 1) / 2, (rows - 1) / 2
+        # Project successive rings toward the viewer, farthest first.
+        for ring in reversed(range(min(10, rows + 2))):
+            depth = ring + 1 - (t * 2.5 % 1)
+            radius = 2.8 / depth
+            dot = (".", pal.low) if depth > 5 else ("+", pal.mid) if depth > 3 else ("•", pal.peak_hot)
+            for spoke in range(32):
+                angle = spoke * math.tau / 32 + depth * 0.13 + t * 0.6
+                x = round(cx + width * radius * math.cos(angle) * 0.5)
+                y = round(cy + rows * radius * math.sin(angle))
+                if 0 <= x < width and 0 <= y < rows:
+                    grid[y][x] = dot
+
+        large = width >= 50 and rows >= 5
+        logo = self._logo if large else ("ACE RADIO"[:width],)
+        scale = 2 if width >= 100 and large else 1
+        left = (width - len(logo[0]) * scale) // 2
+        margin = (rows - len(logo)) // 2
+        colors = (pal.peak, pal.high, pal.mid, pal.low, pal.low)
+        for col in range(len(logo[0])):
+            letter = (col if col < 18 else col - 2) // 6 if large else col * 0.35
+            wave = math.sin(t * 2.6 - letter * 0.85)
+            top = margin + round(min(2, margin) * wave)
+            start = left + col * scale
+            for y in range(max(0, top - 1), min(rows, top + len(logo) + 1)):
+                for x in range(start, start + scale):
+                    if grid[y][x][0] != "░":
+                        grid[y][x] = blank
+            for row, line in enumerate(logo):
+                char = line[col]
+                if char == " ":
+                    continue
+                for x in range(start, start + scale):
+                    y = top + row
+                    if y + 1 < rows and x + 1 < width:
+                        grid[y + 1][x + 1] = ("░", pal.low)
+                    grid[y][x] = ("█" if char == "#" else char, colors[row])
+
+        text = Text(style="on " + pal.empty, no_wrap=True)
+        for y, line in enumerate(grid):
+            if y:
+                text.append("\n")
+            for char, color in line:
+                text.append(char, style=color)
+        text.append("\n")
+        text.append_text(caption)
+        return text
+
+    def _shutdown_frame(self, width: int, rows: int) -> Text:
+        pal = self._palette
+        logo = self._shutdown_logo
+        if width < len(logo[0]) or rows < len(logo):
+            logo = ("S H U T D O W N" if width >= 15 else "SHUTDOWN"[:width],)
+        scale = 2 if len(logo) > 1 and width >= 2 * len(logo[0]) else 1
+        colors = (pal.peak, pal.high, pal.mid, pal.low, pal.low)
+        top = (rows - len(logo)) // 2
+        text = Text(style="on " + pal.empty, no_wrap=True)
+        for y in range(rows):
+            if y:
+                text.append("\n")
+            i = y - top
+            if 0 <= i < len(logo):
+                line = "".join(char * scale for char in logo[i]).replace("#", "█")
+                text.append(line.center(width), style=colors[i])
+            else:
+                text.append(" " * width)
+        return text
+
+    def render(self) -> Text:
+        if self.shutting_down:
+            return self._shutdown_frame(*self.size)
+        if self.demo_time is not None:
+            return self._demo_frame(max(1, self.size.width), max(1, self.size.height), self.demo_time)
+        width = max(8, self.size.width or 8)
+        rows = max(1, self.size.height)
+        bars = resize_bars(self._levels, width)
+        peaks = resize_bars(self._peaks, width)
+        pal = self._palette
+        text = Text()
+        for row in range(rows - 1, -1, -1):
+            threshold = (row + 0.55) / rows
+            line = Text()
+            for i in range(width):
+                level = float(bars[i])
+                peak = float(peaks[i])
+                peak_row = min(rows - 1, int(peak * rows))
+                if peak_row == row and peak > 0.05:
+                    color = pal.peak_hot if row >= rows * 0.75 else pal.peak
+                    line.append("•", style=color)
+                elif level >= threshold:
+                    if row >= rows * 0.75:
+                        color = pal.high
+                    elif row >= rows * 0.45:
+                        color = pal.mid
+                    else:
+                        color = pal.low
+                    line.append("█", style=color)
+                else:
+                    line.append(" ", style="on " + pal.empty)
+            text.append_text(line)
+            if row:
+                text.append("\n")
+        return text
+
+
+class PlayBar(Static):
+    """Read-only visual playhead under the time readout."""
+
+    def __init__(self) -> None:
+        super().__init__(id="play-bar")
+        self._pos = 0.0
+        self._dur = 0.0
+
+    def set_position(self, pos: float, dur: float) -> None:
+        previous = self._thumb()
+        self._pos = max(0.0, pos)
+        self._dur = max(0.0, dur)
+        if self._thumb() != previous:
+            self.refresh()
+
+    def _thumb(self) -> int:
+        if not self._dur:
+            return -1
+        return int(min(1.0, self._pos / self._dur) * max(7, (self.size.width or 40) - 3))
+
+    def render(self) -> Text:
+        # Use content width; fall back when not yet laid out.
+        width = self.size.width or 40
+        inner = max(8, width - 2)
+        text = Text()
+        text.append("[", style="bold #888888")
+        if self._dur <= 0:
+            text.append("─" * inner, style="#444444")
+        else:
+            thumb = self._thumb()
+            if thumb > 0:
+                text.append("█" * thumb, style="bold #59e1c1")
+            text.append("●", style="bold #ffcc75")
+            rest = inner - thumb - 1
+            if rest > 0:
+                text.append("░" * rest, style="#435466")
+        text.append("]", style="bold #888888")
+        return text
+
+
+class GenBanner(Static):
+    """High-visibility generate-mode status line."""
+
+    def __init__(self) -> None:
+        super().__init__("NOW GENERATING… starting", id="gen-banner", classes="-busy")
+        self._mode = "busy"  # busy | idle | off
+        self._detail = "starting"
+        self._tick = 0
+
+    def set_status(self, mode: str, detail: str) -> None:
+        self._mode = "error" if detail.startswith("failed:") else mode
+        self._detail = detail
+        self._paint()
+
+    def pulse(self) -> None:
+        if self._mode == "busy":
+            self._tick = (self._tick + 1) % 4
+            self._paint()
+
+    def _paint(self) -> None:
+        self.set_class(self._mode == "busy", "-busy")
+        self.set_class(self._mode == "idle", "-idle")
+        self.set_class(self._mode == "off", "-off")
+        self.set_class(self._mode == "error", "-error")
+        if self._mode == "error":
+            self.update(Text(self._detail))
+        elif self._mode == "off":
+            self.update(f"GENERATE OFF  ·  {self._detail}")
+        elif self._mode == "busy":
+            pulse = "◐◓◑◒"[self._tick]
+            self.update(Text(f"{pulse} NOW GENERATING  {self._detail}"))
+        else:
+            self.update(f"GENERATE IDLE  ·  {self._detail}")
+
+
+def random_seed() -> str:
+    return str(int.from_bytes(os.urandom(4), "big"))
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def acquire_outdir_lock(lockdir: Path) -> bool:
+    """Create lockdir with a pid file. Reclaim if the previous owner is dead."""
+    pid_path = lockdir / "pid"
+
+    def write_pid() -> None:
+        pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    def clear_lock() -> None:
+        if not lockdir.exists():
+            return
+        for child in lockdir.iterdir():
+            try:
+                child.unlink()
+            except OSError:
+                pass
+        try:
+            lockdir.rmdir()
+        except OSError:
+            pass
+
+    for _ in range(2):
+        try:
+            lockdir.mkdir()
+            write_pid()
+            return True
+        except FileExistsError:
+            old_pid: int | None = None
+            if pid_path.is_file():
+                try:
+                    old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                except ValueError:
+                    old_pid = None
+            if old_pid is not None and pid_alive(old_pid):
+                return False
+            # Stale lock from a crashed run (or pre-pid lockdir).
+            clear_lock()
+    return False
+
+
+def release_outdir_lock(lockdir: Path) -> None:
+    if not lockdir.exists():
+        return
+    for child in lockdir.iterdir():
+        try:
+            child.unlink()
+        except OSError:
+            pass
+    try:
+        lockdir.rmdir()
+    except OSError:
+        pass
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="ace-radio",
+        description="WinAmp-style ACE Music radio TUI",
+    )
+    p.add_argument("outdir", type=Path, help="Folder for generated tracks")
+    p.add_argument(
+        "-p",
+        "--prompt",
+        default=os.environ.get("ACE_RADIO_PROMPT", DEFAULT_PROMPT),
+        help="Fixed generation prompt",
+    )
+    p.add_argument(
+        "-d",
+        "--duration",
+        type=int,
+        default=(
+            int(os.environ["ACE_RADIO_DURATION"])
+            if os.environ.get("ACE_RADIO_DURATION")
+            else None
+        ),
+        help="Target duration in seconds",
+    )
+    p.add_argument(
+        "-f",
+        "--format",
+        choices=("mp3", "wav", "flac"),
+        default=os.environ.get("ACE_RADIO_FORMAT", "mp3"),
+        help="Audio format (default: mp3)",
+    )
+    p.add_argument(
+        "--ace-bin",
+        type=Path,
+        default=Path(os.environ.get("ACE_MUSIC_BIN", DEFAULT_ACE_BIN)),
+        help="Path to ACE Music CLI binary",
+    )
+    return p.parse_args(argv)
+
+
+class StationPrompt(Static):
+    def on_resize(self, event: events.Resize) -> None:
+        width = event.size.width
+        if width < 3:
+            return
+        prompt = self.app.prompt
+        lines = Text(prompt).wrap(self.app.console, width)
+        if len(prompt) > 200 and len(lines) > 5:
+            if len(Text(prompt[:200]).wrap(self.app.console, width)) > 5:
+                prompt = prompt[:197].rstrip() + "..."
+            else:
+                lines[4].truncate(width - 3)
+                prompt = "\n".join(line.plain.rstrip() for line in lines[:5]) + "..."
+        self.styles.height = len(Text(prompt).wrap(self.app.console, width))
+        self.update(prompt)
+
+
+class AceRadioApp(App[None]):
+    TITLE = "ACE Radio"
+    ENABLE_COMMAND_PALETTE = False
+    CSS = """
+    Screen { background: #0b1018; color: #e4edf7; layers: default crt; }
+    .crt { display: none; layer: crt; overlay: screen; position: absolute; width: 100%; background: #000000; }
+    #layout { padding: 0 1; }
+    #title-row, #readout, #track-row { height: 1; }
+    #title-row { background: #1b2838; }
+    #brand, #gen-mode { text-style: bold; padding: 0 1; }
+    #brand { color: #ffcb78; width: 1fr; }
+    #gen-mode.-on { background: #153f3b; color: #74f2cb; }
+    #gen-mode.-off, #gen-banner.-off { color: #ff9e96; background: #391f29; }
+    #gen-banner { height: 1; padding: 0 1; color: #9fcbff; background: #122032; }
+    #gen-banner.-error { color: #ffbf80; }
+    #spectrum { width: 100%; background: #060b10; height: 7; }
+    #track-row, #readout, #play-bar { background: #141e2b; padding: 0 1; }
+    #now-file, #now-state { width: 1fr; height: 1; text-style: bold; }
+    #now-state { color: #71e4c7; }
+    #now-meta, #paths { color: #99aec5; }
+    #underruns { color: #ff9e96; }
+    #now-time { color: #ffe0a6; text-style: bold; }
+    #play-bar { height: 1; width: 100%; }
+    #side { height: 1fr; }
+    #side > Vertical { border: round #334457; background: #101823; padding: 0 1; }
+    #side > Vertical:focus-within { border: round #62d9bf; }
+    #queue-wrap { width: 1fr; }
+    #station-block { width: 1fr; }
+    #theme-wrap { width: 27; }
+    .panel-title { height: 1; color: #9cb1cb; text-style: bold; }
+    #side > Vertical:focus-within .panel-title { color: #75efce; }
+    #station-info { height: 1fr; scrollbar-size-vertical: 1; scrollbar-gutter: stable; }
+    #prompt, #paths { height: auto; }
+    #paths { margin-top: 1; }
+    ListView { height: 1fr; background: transparent; scrollbar-size-vertical: 1; }
+    ListItem, ListItem Label { height: 1; width: 100%; }
+    ListView > ListItem.--highlight { background: #233143; }
+    ListView:focus > ListItem.--highlight { background: #245269; color: #ffffff; }
+    Footer { background: #182231; color: #becde0; }
+    FooterKey .footer-key--key { color: #ffcb78; background: #253143; }
+    #compact-keys { dock: bottom; height: 1; color: #ffcb78; text-align: center; }
+    #layout.short #side > Vertical { border: none; }
+    #layout.short .panel-title { background: #1b2838; }
+    #queue ListItem.-playing Label { color: #85f6d5; text-style: bold; }
+    """
+
+    BINDINGS = [
+        Binding("space", "toggle_pause", "Pause", show=True),
+        Binding("n", "skip", "Skip", show=True),
+        Binding("g", "toggle_generate", "Gen", show=True),
+        Binding("s", "toggle_spectrum", "Spectrum", show=True),
+        Binding("i", "toggle_paths", "Paths", show=True),
+        Binding("t", "toggle_theme_focus", "Theme", show=True),
+        Binding("p", "focus_playlist", "Playlist", show=True),
+        Binding("escape", "focus_playlist", "Playlist", show=False),
+        Binding("q", "quit", "Quit", show=True, priority=True),
+        Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
+    ]
+
+    play_state: reactive[str] = reactive("waiting")
+    gen_state: reactive[str] = reactive("infinite generate starting")
+    now_label: reactive[str] = reactive("—")
+    now_meta: reactive[str] = reactive("")
+    now_time: reactive[str] = reactive("0:00 / 0:00")
+
+    def __init__(
+        self,
+        *,
+        outdir: Path,
+        prompt: str,
+        duration: int | None,
+        fmt: str,
+        ace_bin: Path,
+    ) -> None:
+        super().__init__()
+        self.outdir = outdir
+        self.last_track_file = outdir / ".ace-radio-last-track"
+        self.paths_visible = True
+        self.prompt = prompt
+        self.duration = duration
+        self.fmt = fmt
+        self.ace_bin = ace_bin
+        self.lockdir = outdir / ".ace-radio-lock"
+        self.player = SpectrumPlayer()
+        self.tracks: list[Track] = []
+        self._track_labels: list[Label] = []
+        self.play_index = -1
+        self.generate_enabled = True
+        self._stop = threading.Event()
+        self._gen_index = 0
+        self._owns_lock = False
+        self._play_token = 0
+        self._shutting_down = False
+        self._quit_pending = False
+        self._child_lock = threading.Lock()
+        self._gen_proc: subprocess.Popen[str] | None = None
+        self._gen_out: Path | None = None
+        self._decode_proc: subprocess.Popen[bytes] | None = None
+        settings = load_settings()
+        self.spectrum_enabled = settings.get("spectrum_enabled", True) is not False
+        palette_id = str(settings.get("spectrum_palette", SPECTRUM_PALETTES[0].id))
+        self.palette = PALETTE_BY_ID.get(palette_id, SPECTRUM_PALETTES[0])
+        self._ascii_input = AsciiInputGuard()
+
+    def _station_paths(self) -> Text:
+        paths = Text()
+        for caption, path in (
+            ("Tracks", self.outdir),
+            ("Settings", SETTINGS_PATH),
+            ("Last track", self.last_track_file),
+            ("Session lock", self.lockdir / "pid"),
+            ("Generation log", self.outdir / ".ace-radio-gen-{n}.err"),
+            ("ACE Music CLI", self.ace_bin),
+            ("FFmpeg", which("ffmpeg") or "Not found"),
+        ):
+            if paths:
+                paths.append("\n")
+            paths.append(caption + "\n", style="bold #9fcbff")
+            paths.append(display_path(path))
+        return paths
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="layout"):
+            with Horizontal(id="title-row"):
+                yield Label("▂▅▇  ACE RADIO", id="brand")
+                yield Label("● GEN ON", id="gen-mode", classes="-on")
+            yield GenBanner()
+            yield SpectrumView(self.palette)
+            with Horizontal(id="track-row"):
+                yield Label("—", id="now-file", markup=False)
+                yield Label("", id="now-meta")
+            with Horizontal(id="readout"):
+                yield Label("Waiting", id="now-state", markup=False)
+                yield Label("", id="underruns")
+                yield Label("0:00 / 0:00", id="now-time")
+            yield PlayBar()
+            with Horizontal(id="side"):
+                with Vertical(id="queue-wrap"):
+                    yield Label("PLAYLIST  ·  ↵ Play", id="queue-title", classes="panel-title")
+                    yield ListView(id="queue")
+                with Vertical(id="station-block"):
+                    target = f"  ·  {self.duration}s" if self.duration is not None else ""
+                    yield Label(
+                        f"STATION · {self.fmt.upper()}{target} · i Paths",
+                        id="station-title",
+                        classes="panel-title",
+                    )
+                    with VerticalScroll(id="station-info"):
+                        yield StationPrompt(id="prompt", markup=False)
+                        yield Static(self._station_paths(), id="paths", markup=False)
+                with Vertical(id="theme-wrap"):
+                    yield Label("SPECTRUM THEME  ·  ↑↓", classes="panel-title")
+                    yield ListView(id="theme-list")
+        yield Static(id="compact-keys")
+        yield Footer()
+        yield Static(id="crt-top", classes="crt")
+        yield Static(id="crt-bottom", classes="crt")
+
+    def on_resize(self, event: events.Resize) -> None:
+        self._arrange_panels(event.size)
+
+    def _arrange_panels(self, size=None) -> None:
+        width, height = size or self.size
+        narrow = width < 68
+        short = height < 19
+        self.query_one("#layout").set_class(short, "short")
+        self.query_one("#station-block").display = width >= 108 and height >= 22
+        self.query_one("#paths").display = self.paths_visible
+        target = f"  ·  {self.duration}s" if self.duration is not None else ""
+        hint_paths = "↑↓" if self.paths_visible else "i Paths"
+        self.query_one("#station-title", Label).update(
+            f"STATION · {self.fmt.upper()}{target} · {hint_paths}"
+        )
+        self.query_one("#now-meta").display = not narrow
+        self.query_one("#track-row").display = height >= 11 or (not self.spectrum_enabled and height >= 8)
+        spectrum = self.query_one(SpectrumView)
+        spectrum.display = self.spectrum_enabled and height >= 10
+        self.query_one("#brand", Label).update(
+            "▂▅▇  ACE RADIO" if self.spectrum_enabled else "ACE RADIO · COMPACT"
+        )
+        spectrum.styles.height = max(1, min(14, height // 3, height - 10))
+        themes = self.query_one("#theme-list", ListView)
+        show_themes = self.focused is themes
+        self.query_one("#queue-wrap").display = not narrow or not show_themes
+        panel = self.query_one("#theme-wrap")
+        panel.display = (self.spectrum_enabled and not narrow) or show_themes
+        panel.styles.width = "1fr" if narrow else 27
+        self.query_one(Footer).display = width >= 90
+        keys = self.query_one("#compact-keys", Static)
+        keys.display = width < 90
+        hint = "t Back" if show_themes else "t Theme"
+        if width < 56:
+            keys.update(f"↵ Play  s Spec  i Paths  {hint}  q")
+        else:
+            keys.update(f"↵ Play  Space  n Next  s Spec  i Paths  {hint}  g Gen  q")
+        self._sync_gen_mode_ui(width)
+        self.call_after_refresh(self._reveal_selection)
+
+    def _reveal_selection(self) -> None:
+        for view in self.query(ListView):
+            if view.highlighted_child is not None and view.size.height:
+                view.scroll_to_widget(view.highlighted_child, animate=False)
+
+    def on_mount(self) -> None:
+        if not self.ace_bin.is_file() or not os.access(self.ace_bin, os.X_OK):
+            self.exit(message=f"ACE Music CLI not found: {self.ace_bin}")
+            return
+        if not which("ffmpeg"):
+            self.exit(message="ffmpeg not found on PATH (needed for spectrum playback)")
+            return
+        self.outdir.mkdir(parents=True, exist_ok=True)
+        if not acquire_outdir_lock(self.lockdir):
+            self.exit(message=f"ace-radio already running for: {self.outdir}")
+            return
+        self._owns_lock = True
+
+        self._ascii_input.activate()
+        self.generate_enabled = True
+        self._arrange_panels()
+        self._populate_theme_list()
+        self._set_gen_banner("busy", "clearing ACE backlog, then starting…")
+        self.gen_state = "clearing ACE Music backlog…"
+
+        existing, max_idx = discover_existing(self.outdir)
+        self._gen_index = max_idx
+        for track in existing:
+            self._append_track(track, autoplay=False)
+        if existing:
+            try:
+                last_name = os.fsdecode(self.last_track_file.read_bytes())
+            except OSError:
+                last_name = None
+            index = next((i for i, t in enumerate(existing) if t.path.name == last_name), 0)
+            self._play_at(index)
+            self.call_after_refresh(self._reveal_selection)
+
+        self._spectrum = self.query_one(SpectrumView)
+        self._bar = self.query_one(PlayBar)
+        self.set_interval(0.35, self.query_one(GenBanner).pulse)
+        self.set_interval(1 / 12, self._tick)
+        self.set_interval(1.0, self._ascii_input.ensure)
+        self.bootstrap_and_generate(existing_count=len(existing), max_idx=max_idx)
+
+    def on_unmount(self) -> None:
+        self._stop_runtime()
+        self._ascii_input.deactivate()
+        if self._owns_lock:
+            release_outdir_lock(self.lockdir)
+            self._owns_lock = False
+
+    def on_key(self, event: events.Key) -> None:
+        if not key_is_halfwidth_ascii(event):
+            event.prevent_default()
+            event.stop()
+
+    def _stop_runtime(self) -> None:
+        """Stop playback/generation children. Not Textual's async _shutdown."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._stop.set()
+        self._play_token += 1
+        self.generate_enabled = False
+        with self._child_lock:
+            gen_proc = self._gen_proc
+            decode_proc = self._decode_proc
+            self._gen_proc = None
+            self._decode_proc = None
+        self.player.stop()
+        kill_process_tree(gen_proc)
+        kill_process_tree(decode_proc)
+        try:
+            subprocess.run(
+                [str(self.ace_bin), "stop", "-q"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            self.workers.cancel_all()
+        except Exception:
+            pass
+
+    def watch_now_label(self, value: str) -> None:
+        self.query_one("#now-file", Label).update(value)
+
+    def watch_now_meta(self, value: str) -> None:
+        self.query_one("#now-meta", Label).update(value)
+
+    def watch_now_time(self, value: str) -> None:
+        self.query_one("#now-time", Label).update(value)
+
+    def watch_play_state(self, value: str) -> None:
+        self.query_one("#now-state", Label).update(
+            {"playing": "▶  PLAYING", "paused": "Ⅱ  PAUSED"}.get(value, value)
+        )
+
+    def watch_gen_state(self, value: str) -> None:
+        if value.startswith(("error:", "failed:")):
+            self._set_gen_banner("error", value)
+
+    def _set_gen_banner(self, mode: str, detail: str) -> None:
+        if not self._quit_pending:
+            self.query_one(GenBanner).set_status(mode, detail)
+
+    def _populate_theme_list(self) -> None:
+        theme_list = self.query_one("#theme-list", ListView)
+        theme_list.clear()
+        selected = 0
+        for i, palette in enumerate(SPECTRUM_PALETTES):
+            theme_list.append(ListItem(Label(palette.swatch_label())))
+            if palette.id == self.palette.id:
+                selected = i
+        theme_list.index = selected
+        self.query_one(SpectrumView).set_palette(self.palette)
+
+    def _apply_palette(self, palette: SpectrumPalette, *, announce: bool = False) -> None:
+        if self.palette.id == palette.id:
+            self.query_one(SpectrumView).set_palette(palette)
+            return
+        self.palette = palette
+        self.query_one(SpectrumView).set_palette(palette)
+        settings = load_settings()
+        settings["spectrum_palette"] = palette.id
+        save_settings(settings)
+        if announce:
+            self.gen_state = f"spectrum theme → {palette.title}"
+
+    def action_toggle_spectrum(self) -> None:
+        self.spectrum_enabled = not self.spectrum_enabled
+        if not self.spectrum_enabled:
+            self.player.levels.fill(0)
+            self.player.peaks.fill(0)
+            self.action_focus_playlist()
+        else:
+            self._arrange_panels()
+        settings = load_settings()
+        settings["spectrum_enabled"] = self.spectrum_enabled
+        try:
+            save_settings(settings)
+        except OSError as exc:
+            self.notify(f"表示設定を保存できません: {exc}", severity="warning")
+
+    def action_toggle_paths(self) -> None:
+        self.paths_visible = not self.paths_visible
+        self._arrange_panels()
+        if self.paths_visible and self.query_one("#station-block").display:
+            self.query_one("#station-info").focus()
+        elif self.focused is self.query_one("#station-info"):
+            self.action_focus_playlist()
+
+    def action_focus_playlist(self) -> None:
+        self.query_one("#queue-wrap").display = True
+        self.set_focus(self.query_one("#queue", ListView))
+        self._arrange_panels()
+
+    def action_toggle_theme_focus(self) -> None:
+        themes = self.query_one("#theme-list", ListView)
+        if self.focused is themes:
+            self.action_focus_playlist()
+        else:
+            self.query_one("#theme-wrap").display = True
+            self.set_focus(themes)
+            self._arrange_panels()
+
+    def _sync_gen_mode_ui(self, width: int | None = None) -> None:
+        badge = self.query_one("#gen-mode", Label)
+        short = (width or self.size.width) < 52
+        if self.generate_enabled:
+            badge.update("● GEN ON" if short else "● GENERATE ON  ·  ∞")
+        else:
+            badge.update("■ GEN OFF" if short else "■ GENERATE OFF")
+        badge.set_class(self.generate_enabled, "-on")
+        badge.set_class(not self.generate_enabled, "-off")
+
+    def _tick(self) -> None:
+        if self._quit_pending or self._shutting_down:
+            return
+        player = self.player
+        message = player.poll()
+        if message == "ready":
+            self.play_state = "paused" if player.paused else "playing"
+            try:
+                name = self.tracks[self.play_index].path.name
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+                with os.fdopen(os.open(self.last_track_file, flags, 0o600), "wb") as marker:
+                    marker.write(os.fsencode(name))
+            except OSError as exc:
+                self.notify(f"再生履歴を保存できません: {exc}", severity="warning")
+        elif message:
+            player.stop()
+            if message == "finished":
+                self._play_next()
+            else:
+                self.play_state = message
+        visible = self._spectrum.display
+        demo = visible and not self.tracks and self.generate_enabled and self._gen_proc is not None
+        self._spectrum.update_demo(demo)
+        pos, dur = player.snapshot(spectrum=visible and not demo)
+        if visible and not demo:
+            self._spectrum.set_levels(player.levels, player.peaks)
+        self._bar.set_position(pos, dur)
+        self.now_time = f"{format_time(pos)} / {format_time(dur)}"
+        drops = player.underruns + (player.state[2] if player.active else 0)
+        if drops:
+            self.query_one("#underruns", Label).update(f"XRUN {drops}  ")
+
+    def _mark_track(self, track: Track | None) -> None:
+        queue = self.query_one("#queue", ListView)
+        if 0 <= self.play_index < len(queue.children):
+            row = queue.children[self.play_index]
+            row.set_class(track is not None, "-playing")
+            label = self.tracks[self.play_index].label
+            self._track_labels[self.play_index].update("▶ " + label.lstrip() if track else label)
+
+    def _play_at(self, index: int) -> None:
+        if self._quit_pending or index < 0 or index >= len(self.tracks):
+            return
+        track = self.tracks[index]
+        self._mark_track(None)
+        self.play_index = index
+        self.play_state = "decoding…"
+        self.now_label = track.path.name
+        self.now_meta = (
+            f"#{track.index:04d} · seed {track.seed}"
+            if track.seed != "file"
+            else "existing file"
+        )
+        queue = self.query_one("#queue", ListView)
+        queue.index = index
+        self._mark_track(track)
+        self._play_token += 1
+        token = self._play_token
+        self.play_track(track, token)
+
+    def _play_next(self) -> None:
+        nxt = self.play_index + 1
+        if nxt >= len(self.tracks):
+            self._mark_track(None)
+            self.play_state = "waiting for next generated track"
+            self.now_label = "—"
+            self.now_meta = ""
+            self.now_time = "0:00 / 0:00"
+            self.query_one(PlayBar).set_position(0.0, 0.0)
+            return
+        self._play_at(nxt)
+
+    def _set_decode_proc(self, proc: subprocess.Popen[bytes] | None) -> None:
+        with self._child_lock:
+            self._decode_proc = proc
+
+    @work(thread=True, exclusive=True, group="playback")
+    def play_track(self, track: Track, token: int) -> None:
+        try:
+            # Decode+start on worker so UI stays responsive.
+            audio = decode_audio(
+                track.path,
+                SAMPLE_RATE,
+                stop_event=self._stop,
+                on_proc=self._set_decode_proc,
+            )
+        except Cancelled:
+            return
+        except Exception as exc:
+            if token != self._play_token or self._stop.is_set():
+                return
+            self.call_from_thread(setattr, self, "play_state", f"decode failed: {exc}")
+            return
+
+        if token != self._play_token or self._stop.is_set():
+            return
+
+        def start() -> None:
+            if self._quit_pending or token != self._play_token or self._stop.is_set():
+                return
+            try:
+                self.player.start(audio)
+            except Exception as exc:
+                self.play_state = f"play failed: {exc}"
+                return
+            self.play_state = "opening audio…"
+
+        self.call_from_thread(start)
+
+    def _append_track(self, track: Track, *, autoplay: bool = True) -> None:
+        self.tracks.append(track)
+        label = Label(track.label, markup=False)
+        self._track_labels.append(label)
+        self.query_one("#queue", ListView).append(ListItem(label))
+        self.query_one("#queue-title", Label).update(f"PLAYLIST  {len(self.tracks):02d}  ·  ↵ Play")
+        waiting = self.play_state.startswith("waiting") or self.play_index < 0
+        if autoplay and waiting and not self.player.active:
+            self._play_next()
+
+    @work(thread=True, exclusive=True, group="generate")
+    def bootstrap_and_generate(self, existing_count: int, max_idx: int) -> None:
+        note = clear_ace_backlog(self.ace_bin)
+        if self._stop.is_set():
+            return
+        if existing_count:
+            detail = (
+                f"{note} · loaded {existing_count} existing · "
+                f"next #{max_idx + 1:04d}"
+            )
+        else:
+            detail = f"{note} · starting first track"
+        self.call_from_thread(setattr, self, "gen_state", detail)
+        self.call_from_thread(self._set_gen_banner, "busy", "starting first generate…")
+        self._generate_forever()
+
+    def _sync_gen_index_from_disk(self) -> None:
+        _, max_idx = discover_existing(self.outdir)
+        self._gen_index = max_idx
+
+    def _next_generate_slot(self) -> tuple[int, str, Path]:
+        """Pick the next free #nnnn from files on disk. Index advances only after success."""
+        self._sync_gen_index_from_disk()
+        idx = self._gen_index + 1
+        while True:
+            seed = random_seed()
+            out = self.outdir / f"{idx:04d}-s{seed}.{self.fmt}"
+            if any(self.outdir.glob(f"{idx:04d}-s*.*")):
+                idx += 1
+                continue
+            return idx, seed, out
+
+    def _discard_incomplete_generate(self, out: Path | None) -> None:
+        if out is None:
+            return
+        try:
+            if out.exists():
+                out.unlink()
+        except OSError:
+            pass
+
+    def _generate_forever(self) -> None:
+        while not self._stop.is_set() and not self._quit_pending:
+            if not self.generate_enabled:
+                self.call_from_thread(
+                    setattr, self, "gen_state", "generate STOPPED — press g to resume"
+                )
+                self.call_from_thread(
+                    self._set_gen_banner,
+                    "off",
+                    "press g to resume infinite generate",
+                )
+                time.sleep(0.4)
+                continue
+
+            idx, seed, out = self._next_generate_slot()
+            detail = f"#{idx:04d} · seed {seed}"
+            if self.duration is not None:
+                detail += f" · target {self.duration}s"
+            self.call_from_thread(
+                setattr, self, "gen_state", f"NOW GENERATING {detail}"
+            )
+            self.call_from_thread(self._set_gen_banner, "busy", detail)
+
+            cmd = [
+                str(self.ace_bin),
+                "run",
+                self.prompt,
+                "--seed",
+                seed,
+                "-o",
+                str(out),
+                "--quiet",
+            ]
+            if self.duration is not None:
+                cmd.extend(["--duration", str(self.duration)])
+
+            err_path = self.outdir / f".ace-radio-gen-{idx}.err"
+            try:
+                err_f = err_path.open("w", encoding="utf-8")
+            except OSError as exc:
+                self.call_from_thread(setattr, self, "gen_state", f"error: {exc}")
+                self._stop.set()
+                return
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_f,
+                    text=True,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                err_f.close()
+                self.call_from_thread(setattr, self, "gen_state", f"error: {exc}")
+                self._stop.set()
+                return
+
+            with self._child_lock:
+                self._gen_proc = proc
+                self._gen_out = out
+            cancelled = False
+            try:
+                while proc.poll() is None:
+                    if self._stop.is_set() or not self.generate_enabled:
+                        kill_process_tree(proc)
+                        cancelled = True
+                        break
+                    time.sleep(0.2)
+            finally:
+                with self._child_lock:
+                    if self._gen_proc is proc:
+                        self._gen_proc = None
+                    if self._gen_out is out:
+                        self._gen_out = None
+                try:
+                    err_f.close()
+                except OSError:
+                    pass
+
+            stderr = ""
+            try:
+                stderr = err_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+            try:
+                err_path.unlink()
+            except OSError:
+                pass
+
+            if cancelled or self._stop.is_set() or not self.generate_enabled:
+                self._discard_incomplete_generate(out)
+                self._sync_gen_index_from_disk()
+                if self._stop.is_set():
+                    return
+                continue
+
+            if proc.returncode != 0 or not out.is_file():
+                self._discard_incomplete_generate(out)
+                self._sync_gen_index_from_disk()
+                err = (stderr or "").strip().splitlines()
+                msg = err[-1] if err else f"exit {proc.returncode}"
+                self.call_from_thread(setattr, self, "gen_state", f"failed: {msg}")
+                self.call_from_thread(self._set_gen_banner, "busy", f"failed: {msg}")
+                time.sleep(2)
+                continue
+
+            self._gen_index = idx
+            track = Track(index=idx, seed=seed, path=out)
+            self.call_from_thread(self._append_track, track)
+            idle = f"last finished #{idx:04d} · starting next…"
+            self.call_from_thread(setattr, self, "gen_state", idle)
+            self.call_from_thread(self._set_gen_banner, "idle", idle)
+
+    def action_toggle_pause(self) -> None:
+        # WinAmp-like: if idle, play the highlighted playlist row; else pause/resume.
+        if self.player.paused:
+            if self.player.toggle_pause():
+                self.play_state = "playing"
+            return
+        if self.player.active:
+            if self.player.toggle_pause():
+                self.play_state = "paused"
+            return
+        queue = self.query_one("#queue", ListView)
+        index = queue.index
+        if index is None:
+            index = 0 if self.tracks else None
+        if index is None or index < 0 or index >= len(self.tracks):
+            return
+        self._play_at(index)
+
+    def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
+        """Theme swatches preview live as the highlight moves (no Enter)."""
+        list_view = event.list_view
+        if list_view.id != "theme-list":
+            return
+        index = list_view.index
+        if index is None or index < 0 or index >= len(SPECTRUM_PALETTES):
+            return
+        item = event.item
+        if item is not None:
+            try:
+                list_view.scroll_to_widget(item, animate=False)
+            except Exception:
+                pass
+            try:
+                item.scroll_visible(animate=False)
+            except Exception:
+                pass
+        self._apply_palette(SPECTRUM_PALETTES[index])
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        """Enter on playlist plays the highlighted track."""
+        list_view = event.list_view
+        if list_view.id == "theme-list":
+            return
+        index = list_view.index
+        if index is None or index < 0 or index >= len(self.tracks):
+            return
+        self.player.stop()
+        self._play_at(index)
+
+    def action_skip(self) -> None:
+        if self.play_index >= len(self.tracks) - 1 and not self.player.active:
+            return
+        self._play_token += 1
+        self.player.stop()
+        self._play_next()
+
+    def action_toggle_generate(self) -> None:
+        self.generate_enabled = not self.generate_enabled
+        self._sync_gen_mode_ui()
+        if self.generate_enabled:
+            self.gen_state = "infinite generate ON — resuming"
+            self._set_gen_banner("busy", "resuming infinite generate…")
+        else:
+            self.gen_state = "generate STOPPED — press g to resume"
+            self._set_gen_banner("off", "press g to resume infinite generate")
+            # Stop the in-flight ACE job so it does not keep filling the queue.
+            with self._child_lock:
+                gen_proc = self._gen_proc
+                gen_out = self._gen_out
+            kill_process_tree(gen_proc)
+            self._discard_incomplete_generate(gen_out)
+            self._sync_gen_index_from_disk()
+            try:
+                subprocess.run(
+                    [str(self.ace_bin), "stop", "-q"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=15,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        return False if self._quit_pending else super().check_action(action, parameters)
+
+    def action_quit(self) -> None:
+        if self._quit_pending or self._shutting_down:
+            return
+        self._quit_pending = True
+        self.play_state = "SHUTDOWN"
+        self.query_one(SpectrumView).shutting_down = True
+        badge = self.query_one("#gen-mode", Label)
+        badge.update("SHUTDOWN")
+        badge.set_class(False, "-on")
+        badge.set_class(True, "-off")
+        banner = self.query_one(GenBanner)
+        banner._mode = "off"
+        banner.set_class(False, "-busy")
+        banner.set_class(False, "-idle")
+        banner.set_class(False, "-error")
+        banner.set_class(True, "-off")
+        banner.update("SHUTDOWN")
+        self.call_after_refresh(self._start_power_off)
+
+    def _start_power_off(self) -> None:
+        self._stop_runtime()
+        top = self.query_one("#crt-top", Static)
+        bottom = self.query_one("#crt-bottom", Static)
+        started = time.monotonic()
+
+        def draw() -> None:
+            elapsed = time.monotonic() - started
+            width, height = self.size
+            cy = height // 2
+            pal = self.palette
+            if elapsed >= 0.85 or not width or not height:
+                timer.stop()
+                bottom.display = False
+                top.styles.height = height
+                top.update("")
+                top.display = True
+                self.call_after_refresh(self.exit)
+                return
+            if elapsed < 0.15:
+                return
+
+            # Mask the live screen from both edges, then collapse the scanline.
+            gap = round(cy * max(0, (0.48 - elapsed) / 0.33) ** 2)
+            upper = cy - gap
+            lower = min(height, cy + gap + 1)
+            noise = "     .:·+░▒"
+            if gap:
+                edge = Text("".join(random.choices(noise, k=width)), style=pal.low)
+                upper_text = Text("\n" * max(0, upper - 1)) + edge
+                lower_text = Text("".join(random.choices(noise, k=width)), style=pal.mid)
+            else:
+                upper = lower = height
+                fade = min(1, max(0, (0.76 - elapsed) / 0.28))
+                length = max(1, round(width * fade ** 2))
+                beam = "━" * length if length > 1 else ("✦" if elapsed < 0.8 else "·")
+                upper_text = Text("\n" * max(0, cy - 3), no_wrap=True)
+                lower_text = Text()
+                for y in range(max(0, cy - 3), min(height, cy + 4)):
+                    if y == cy:
+                        upper_text.append(beam.center(width), style=pal.peak)
+                    else:
+                        distance = abs(y - cy)
+                        sparks = [" "] * width
+                        for _ in range(round(width * fade / (8 * distance))):
+                            sparks[random.randrange(width)] = random.choice(".+·*")
+                        upper_text.append("".join(sparks), style=pal.mid if distance == 1 else pal.low)
+                    if y < min(height - 1, cy + 3):
+                        upper_text.append("\n")
+            top.styles.height = upper
+            bottom.styles.height = height - lower
+            bottom.styles.offset = (0, lower)
+            top.update(upper_text)
+            bottom.update(lower_text)
+            top.display = upper > 0
+            bottom.display = lower < height
+
+        timer = self.set_interval(1 / 30, draw)
+
+def _is_exec(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def resolve_ace_bin(preferred: Path) -> Path | None:
+    preferred = preferred.expanduser()
+    if _is_exec(preferred):
+        return preferred
+    if found := which("acemusic"):
+        path = Path(found)
+        if _is_exec(path):
+            return path
+    local = Path.home() / ".local" / "bin" / "acemusic"
+    if _is_exec(local):
+        return local
+    if sys.platform == "win32" and _is_exec(exe := local.with_suffix(".exe")):
+        return exe
+    return None
+
+
+_ACE_INSTALL = "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/"
+
+
+def ace_install_cmd() -> list[str]:
+    if sys.platform == "win32":
+        return ["powershell", "-Command", f"irm {_ACE_INSTALL}install.ps1 | iex"]
+    return ["sh", "-c", f"curl -fsSL {_ACE_INSTALL}install.sh | sh"]
+
+
+def ffmpeg_install_cmd() -> list[str] | None:
+    if which("brew"):
+        return ["brew", "install", "ffmpeg"]
+    if sys.platform == "win32" and which("winget"):
+        return [
+            "winget",
+            "install",
+            "-e",
+            "--id",
+            "Gyan.FFmpeg",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ]
+    return None
+
+
+def ensure_runtime_deps(preferred_ace: Path) -> Path:
+    ace = resolve_ace_bin(preferred_ace)
+    ffmpeg = which("ffmpeg")
+    if ace is not None and ffmpeg:
+        return ace
+
+    commands: list[list[str]] = []
+    manual_ffmpeg = False
+    if ace is None:
+        local = Path.home() / ".local" / "bin" / "acemusic"
+        print("ACE Music CLI not found.", file=sys.stderr)
+        print(f"  looked: {preferred_ace.expanduser()}", file=sys.stderr)
+        print("  looked: " + (which("acemusic") or "acemusic on PATH (not found)"), file=sys.stderr)
+        print(f"  looked: {local}", file=sys.stderr)
+        if sys.platform == "win32":
+            print(f"  looked: {local.with_suffix('.exe')}", file=sys.stderr)
+        cmd = ace_install_cmd()
+        print(f"  install: {shlex.join(cmd)}", file=sys.stderr)
+        print(
+            "  warning: ACE Music may download ~13 GB of models and take several minutes.",
+            file=sys.stderr,
+        )
+        commands.append(cmd)
+    if not ffmpeg:
+        print("ffmpeg not found on PATH.", file=sys.stderr)
+        if ff_cmd := ffmpeg_install_cmd():
+            print(f"  install: {shlex.join(ff_cmd)}", file=sys.stderr)
+            commands.append(ff_cmd)
+        else:
+            print(
+                "  no automatic installer found (brew, or winget on Windows). Install ffmpeg manually.",
+                file=sys.stderr,
+            )
+            manual_ffmpeg = True
+    if manual_ffmpeg and not commands:
+        sys.exit("ace-radio: ffmpeg must be installed manually. Not starting.")
+    if not sys.stdin.isatty():
+        sys.exit("ace-radio: stdin is not a TTY. Not running installers. Not starting.")
+    sys.stderr.write("Run these installers now? [y/N] ")
+    sys.stderr.flush()
+    if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+        sys.exit("ace-radio: installers not approved. Not starting.")
+    for cmd in commands:
+        shown = shlex.join(cmd)
+        print(f"Running: {shown}", file=sys.stderr)
+        try:
+            result = subprocess.run(cmd, check=False)
+        except OSError as exc:
+            print(f"Failed to start {shown}: {exc}", file=sys.stderr)
+            continue
+        if result.returncode != 0:
+            print(f"Installer exited {result.returncode}: {shown}", file=sys.stderr)
+    ace = resolve_ace_bin(preferred_ace)
+    ffmpeg = which("ffmpeg")
+    if ace is not None and ffmpeg:
+        return ace
+    missing = [
+        name
+        for name, ok in (("ACE Music CLI", ace), ("ffmpeg", ffmpeg))
+        if not ok
+    ]
+    sys.exit(
+        "ace-radio: still missing after install: " + ", ".join(missing) + ". Not starting."
+    )
+
+
+def main() -> None:
+    args = parse_args()
+    # Windows: ImmDisableIME must run before the first top-level window exists.
+    prepare_ascii_input_process()
+    ace_bin = ensure_runtime_deps(args.ace_bin)
+    app = AceRadioApp(
+        outdir=args.outdir.expanduser().resolve(),
+        prompt=args.prompt,
+        duration=args.duration,
+        fmt=args.format,
+        ace_bin=ace_bin,
+    )
+    # Spawn the tracker before Textual replaces stderr with a stream whose fileno is -1.
+    resource_tracker.ensure_running()
+    try:
+        app.run()
+    except KeyboardInterrupt:
+        app._stop_runtime()
+        app._ascii_input.deactivate()
+
+
+if __name__ == "__main__":
+    main()
+
