@@ -5,7 +5,8 @@
 ACE Musicで曲を生成しながら連続再生する、ターミナル向けのラジオ風プレイヤーです。
 WinAmp風のスペクトラム表示とプレイリスト操作を、1画面にまとめています。
 
-配布物は実行ファイル `ace-radio` だけです。Python依存は起動時に `uv` が解決します。
+本体は実行ファイル `ace-radio` です。Python依存は起動時に `uv` が解決します。
+曲の生成には [ACE Music](https://acemusic.ai) を使います。
 
 ![ACE Radioのスクリーンショット](assets/images/ace-radio-screenshot.png)
 
@@ -91,6 +92,13 @@ chmod +x ace-radio
 Pythonは3.11以上が必要です。依存パッケージはスクリプト先頭の宣言に従い、`uv` が用意します。
 ACE Music CLIの既定探索順は、`--ace-bin`、PATH上の `acemusic`、`~/.local/bin/acemusic` です。
 macOSでは `/Applications/ACE Music.app/Contents/MacOS/acemusic` も参照します。
+
+## ライセンス
+
+AceRadioはMIT Licenseです。詳細は [LICENSE](LICENSE) を見てください。
+
+生成音源とACE Musicのモデルは別扱いです。生成の実行には、このリポジトリのMITだけでなく [ACE Music v1 Flash Community License](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE) が適用されます。
+ACE MusicのソースコードリポジトリはApache-2.0です。
 
 ## トラブルシューティング
 

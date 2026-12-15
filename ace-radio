@@ -1322,6 +1322,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="ace-radio",
         description="WinAmp-style ACE Music radio TUI",
+        epilog="Uses ACE Music (https://acemusic.ai). AceRadio is MIT-licensed.",
     )
     p.add_argument("outdir", type=Path, help="Folder for generated tracks")
     p.add_argument(
@@ -1493,12 +1494,15 @@ class AceRadioApp(App[None]):
                 paths.append("\n")
             paths.append(caption + "\n", style="bold #9fcbff")
             paths.append(display_path(path))
+        paths.append("\n\n")
+        paths.append("ACE Music\n", style="bold #9fcbff")
+        paths.append("https://acemusic.ai")
         return paths
 
     def compose(self) -> ComposeResult:
         with Vertical(id="layout"):
             with Horizontal(id="title-row"):
-                yield Label("▂▅▇  ACE RADIO", id="brand")
+                yield Label("▂▅▇  ACE RADIO  ·  ACE Music  acemusic.ai", id="brand")
                 yield Label("● GEN ON", id="gen-mode", classes="-on")
             yield GenBanner()
             yield SpectrumView(self.palette)
@@ -1552,7 +1556,11 @@ class AceRadioApp(App[None]):
         spectrum = self.query_one(SpectrumView)
         spectrum.display = self.spectrum_enabled and height >= 10
         self.query_one("#brand", Label).update(
-            "▂▅▇  ACE RADIO" if self.spectrum_enabled else "ACE RADIO · COMPACT"
+            (
+                "▂▅▇  ACE RADIO  ·  ACE Music  acemusic.ai"
+                if self.spectrum_enabled
+                else "ACE RADIO · ACE Music  acemusic.ai"
+            )
         )
         spectrum.styles.height = max(1, min(14, height // 3, height - 10))
         themes = self.query_one("#theme-list", ListView)

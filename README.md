@@ -5,7 +5,8 @@
 A terminal radio-style player that generates tracks with ACE Music and plays them continuously.
 It puts a WinAmp-style spectrum display and playlist controls on one screen.
 
-The only distributed file is the `ace-radio` executable. Python dependencies are resolved by `uv` at launch.
+The main program is the `ace-radio` executable. Python dependencies are resolved by `uv` at launch.
+Music generation uses [ACE Music](https://acemusic.ai).
 
 ![ACE Radio screenshot](assets/images/ace-radio-screenshot.png)
 
@@ -92,6 +93,13 @@ The settings file stores spectrum visibility and the selected color theme.
 Python 3.11 or newer is required. Dependencies follow the declarations at the top of the script and are provided by `uv`.
 ACE Music CLI is looked up in this order: `--ace-bin`, `acemusic` on `PATH`, then `~/.local/bin/acemusic`.
 On macOS, `/Applications/ACE Music.app/Contents/MacOS/acemusic` is also checked.
+
+## License
+
+AceRadio is released under the MIT License. See [LICENSE](LICENSE).
+
+Generated audio and the ACE Music models are separate. Running generation is subject to the [ACE Music v1 Flash Community License](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE), not only this repository's MIT terms.
+ACE Music's source code repository is under Apache-2.0.
 
 ## Troubleshooting
 
