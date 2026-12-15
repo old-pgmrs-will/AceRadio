@@ -7,6 +7,8 @@ It puts a WinAmp-style spectrum display and playlist controls on one screen.
 
 The only distributed file is the `ace-radio` executable. Python dependencies are resolved by `uv` at launch.
 
+![ACE Radio screenshot](assets/images/ace-radio-screenshot.png)
+
 ## Requirements
 
 You need [uv](https://docs.astral.sh/uv/), the [ACE Music CLI](https://github.com/ACE-Music/ACE-Music-V1-Flash) (`acemusic`), and ffmpeg.

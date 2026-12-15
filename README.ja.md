@@ -7,6 +7,8 @@ WinAmp風のスペクトラム表示とプレイリスト操作を、1画面に�
 
 配布物は実行ファイル `ace-radio` だけです。Python依存は起動時に `uv` が解決します。
 
+![ACE Radioのスクリーンショット](assets/images/ace-radio-screenshot.png)
+
 ## 必要なもの
 
 起動には [uv](https://docs.astral.sh/uv/)、[ACE Music CLI](https://github.com/ACE-Music/ACE-Music-V1-Flash)（`acemusic`）、ffmpegが必要です。
